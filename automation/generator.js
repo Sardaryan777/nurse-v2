@@ -68,11 +68,15 @@ async function waitForSettle(page, timeout) {
  * @param {Object} [opts.nurses]       { "MM/DD/YYYY": "Nurse Name / LVN" } per-visit nurses
  * @param {boolean} [opts.bid]         "BID" in email subject -> check BID Patient box
  * @param {boolean} [opts.wound]       "Wound" in email subject -> check Wound mode box
+ * @param {object}  [opts.description] Description mode: the nurse's account of the episode,
+ *                                     { general, perDate, perIndex }, from the email body
+ * @param {object}  [opts.discharge]   end of care read from the attached documents ->
+ *                                     the LAST note is written as the discharge visit
  * @param {boolean} [opts.word]        "Word" in email subject -> deliver .docx instead of PDF
  * @returns {Promise<{pdfs:Array,noteCount:number,skippedDates:string[],certPeriod:object}>}
  */
 export async function runGenerator(opts) {
-  const { url, pdfBuffer, pdfFilename, agencyName, nurseName, nurses = {}, bid = false, wound = false, word = false, requestedNotes = 0, injection = null } = opts;
+  const { url, pdfBuffer, pdfFilename, agencyName, nurseName, nurses = {}, bid = false, wound = false, word = false, requestedNotes = 0, injection = null, discharge = null, description = null } = opts;
   let visits = opts.visits || [];
   // "9 notes" with no dates: generate that many undated notes.
   const undated = visits.length === 0 && requestedNotes > 0;
@@ -112,6 +116,21 @@ export async function runGenerator(opts) {
       if (window.__automation.setWound) window.__automation.setWound(woundFlag);
     }, visits, nurses, bid, wound, undated);
 
+    // End of care, when the attached documents established one. Older
+    // generator builds have no setDischarge; the worker still drops the
+    // dates after the discharge, so the notes are never wrong - the last one
+    // just reads as a routine visit until the site is updated.
+    if (discharge) {
+      const applied = await page.evaluate((d) => {
+        if (!window.__automation.setDischarge) return false;
+        window.__automation.setDischarge(d);
+        return true;
+      }, discharge);
+      console.log(applied
+        ? `  Discharge ${discharge.date} applied — last note will be the discharge visit.`
+        : `  This generator build has no setDischarge — dates after ${discharge.date} were still dropped, but the last note will read as a routine visit.`);
+    }
+
     // Give React a moment to commit state.
     await sleep(500);
     if (!undated) {
@@ -137,6 +156,24 @@ export async function runGenerator(opts) {
       if (!ok) throw new Error(`The generator website is out of date (bridge version ${siteVersion}, needs 18+) and cannot do injection/IV notes. Upload frontend/src/App.jsx to GitHub, wait for the nurse-v2 service to redeploy, then resend this email.`);
       await sleep(500);
       await waitForState(page, s => s.injection === true, { timeout: 15000, label: "injection order applied" });
+    }
+
+    // 4a-ii. DESCRIPTION MODE: what the nurse said about this episode. Applied
+    //        after extraction so the site has the 485 to check it against.
+    if (description) {
+      const ok = await page.evaluate((d) => {
+        if (!window.__automation.setDescription) return false;
+        window.__automation.setDescription(d);
+        return true;
+      }, description);
+      if (!ok) {
+        throw new Error(
+          `The generator website is out of date (bridge version ${siteVersion}, needs 21+) and cannot do ` +
+          `Description mode. Deploy frontend/src/App.jsx, then resend this email - or resend now without ` +
+          `"Description" in the subject to get regular notes from the 485 alone.`
+        );
+      }
+      await sleep(300);
     }
 
     // 4b. UNDATED MODE: the email asked for N notes with no dates. The cert
@@ -198,8 +235,8 @@ export async function runGenerator(opts) {
 
     let pdfs;
     if (word) {
-      // Editable Word document instead of PDF.
-      pdfs = [await buildWordDoc(browser, notesHTML, `${baseName}.doc`)];
+      // Editable Word documents instead of PDF - one per visit.
+      pdfs = await buildWordDocs(browser, notesHTML, patientTag, undated);
     } else {
       const mergedPdf = await renderNotesToPdf(browser, notesHTML, `${baseName}.pdf`);
       // Tuck the structured batch into the PDF's metadata so a later Correction
@@ -208,9 +245,22 @@ export async function runGenerator(opts) {
       pdfs = [mergedPdf];
     }
 
+    // Where the nurse's account and the 485 disagree. Read from the site
+    // rather than worked out here: it is the side that holds the extracted
+    // plan of care.
+    let conflicts = [];
+    if (description) {
+      conflicts = await page.evaluate(() =>
+        (window.__automation.getDescriptionConflicts ? window.__automation.getDescriptionConflicts() : [])
+      ).catch(() => []);
+      if (conflicts.length) console.log(`${conflicts.length} conflict(s) between the description and the 485.`);
+    }
+
     if (skippedDates.length) console.log(`Skipped ${skippedDates.length} date(s) outside cert period: ${skippedDates.join(", ")}`);
-    console.log(`Delivered 1 ${word ? "Word document" : "merged PDF"}: ${pdfs[0].filename} (${noteCount} note(s)).`);
-    return { pdfs, noteCount, skippedDates, certPeriod, batch };
+    console.log(word
+      ? `Delivered ${pdfs.length} Word document(s), one per visit (${noteCount} note(s)).`
+      : `Delivered 1 merged PDF: ${pdfs[0].filename} (${noteCount} note(s)).`);
+    return { pdfs, noteCount, skippedDates, certPeriod, batch, conflicts };
   } finally {
     await browser.close();
     fs.unlink(tmpPdf).catch(() => {});
@@ -271,7 +321,7 @@ function spreadVisits(n, certPeriod, nurseName) {
 // Subject contains "Word" -> deliver editable .docx instead of PDF.
 // Word has no flexbox, so the two-column body is rebuilt as a TABLE (which Word
 // renders correctly). Everything else — fonts, checkboxes, sizes — is unchanged.
-async function buildWordDoc(browser, notesHTML, filename) {
+async function renderWordBodies(browser, notesHTML) {
   const p = await browser.newPage();
   const bodies = [];
   let styleBlock = "";
@@ -393,19 +443,55 @@ async function buildWordDoc(browser, notesHTML, filename) {
     bodies.push(res.body);
   }
   await p.close();
+  return { bodies, styleBlock };
+}
 
-  // Word-native HTML: Word opens and edits this directly, and renders the CSS
-  // properly (no third-party docx builder, no XML escaping problems).
+/**
+ * Wrap rendered note bodies as ONE Word file.
+ *
+ * Word-native HTML: Word opens and edits this directly, and renders the CSS
+ * properly (no third-party docx builder, no XML escaping problems).
+ */
+function wrapWordDoc(bodies, styleBlock, filename) {
   const NS = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">';
   const MSO = '<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View><w:Zoom>100</w:Zoom></w:WordDocument></xml><![endif]-->';
   const PAGE = '@page WordSection1 {size:210mm 297mm; margin:10mm 8mm 10mm 8mm;} div.WordSection1 {page:WordSection1;} table{border-collapse:collapse}';
   const BRK = '<br clear="all" style="page-break-before:always">';
   const head = NS + '<head><meta charset="utf-8">' + MSO + '<style>' + PAGE + styleBlock + '</style></head><body><div class="WordSection1">';
   const body = bodies.map((b, i) => (i ? BRK + b : b)).join("");
-  const html = head + body + '</div></body></html>';
+  return {
+    filename,
+    buffer: Buffer.from(head + body + '</div></body></html>', "utf8"),
+    mimeType: "application/msword"
+  };
+}
 
-  console.log(`Built Word document: ${filename} (${notesHTML.length} note(s)).`);
-  return { filename, buffer: Buffer.from(html, "utf8"), mimeType: "application/msword" };
+/**
+ * ONE WORD FILE PER VISIT.
+ *
+ * A single file holding nine notes is one file to open and nine to scroll
+ * past; a nurse signing Tuesday's visit wants Tuesday's visit. Each note
+ * becomes its own document, named after the visit it documents, so the
+ * attachment list in the email IS the visit list.
+ *
+ * The bodies are rendered once and wrapped nine times - the expensive part
+ * is Puppeteer laying out each note, not building the wrapper.
+ *
+ * Undated batches have no date to name a file after, so they are numbered in
+ * the order they were generated, which is the order they are meant to be
+ * signed.
+ */
+async function buildWordDocs(browser, notesHTML, patientTag, undated) {
+  const { bodies, styleBlock } = await renderWordBodies(browser, notesHTML);
+  const files = bodies.map((body, i) => {
+    const source = notesHTML[i]?.filename || "";
+    // "Note-PATIENT-10-06-2026-0900.html" -> "Note-PATIENT-10-06-2026-0900.doc"
+    const named = /^Note-.+\.html$/i.test(source) ? source.replace(/\.html$/i, ".doc") : "";
+    const fallback = `Note-${patientTag}-visit-${String(i + 1).padStart(2, "0")}.doc`;
+    return wrapWordDoc([body], styleBlock, undated || !named ? fallback : named);
+  });
+  console.log(`Built ${files.length} Word document(s), one per visit.`);
+  return files;
 }
 
 // ── THE ONE PDF LAYOUT ENGINE ───────────────────────────────────────────────

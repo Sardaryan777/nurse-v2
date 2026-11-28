@@ -263,3 +263,91 @@ export async function extractInjectionOrders(docs) {
     flush: str(device.flush), dressing: str(device.dressing)
   };
 }
+
+// ── DISCHARGE / END OF SERVICE ───────────────────────────────────────────────
+//
+// WHY THIS IS A HARD STOP AND NOT A HINT
+//
+// A discharge summary, a death notification, or a physician order ending care
+// says one thing that no note may contradict: after this date the patient was
+// not visited, because there was nobody to visit.
+//
+// The case this was written for: a recertification 485 and a one-page
+// discharge summary arrived together. The summary read "patient went to sleep
+// and was found deceased in the morning ... home health services are
+// discontinued as of today due to patient's death." The emailed request still
+// listed a month of visit dates. Without this, every one of those dates would
+// have been written up as a routine visit - skilled observation continuing, a
+// patient verbalising understanding - days after the patient had died.
+//
+// So the date is read from the documents and enforced by the caller. When no
+// date can be read but the documents clearly describe a discharge, the date
+// comes back empty and the caller must ask a person rather than guess.
+export async function extractDischarge(docs) {
+  const anthropic = client();
+  const content = [];
+  for (const d of docs) {
+    content.push({ type: "text", text: "Document: " + (d.filename || "attachment.pdf") });
+    content.push({ type: "document", source: { type: "base64", media_type: "application/pdf", data: d.buffer.toString("base64") } });
+  }
+  content.push({ type: "text", text: [
+    "You are reading home-health documents for ONE patient.",
+    "Decide whether these documents say that THIS HOME HEALTH AGENCY'S nursing care ENDED, and on what date.",
+    "",
+    "THE DISTINCTION THAT MATTERS MOST - who discharged the patient, and from what:",
+    "A HOSPITAL discharge summary, an emergency department record, a skilled nursing facility discharge, or a",
+    "History and Physical is NOT an ending. A patient discharged FROM a hospital TO home is a patient whose home",
+    "health care is beginning or resuming - it is the reason the 485 exists. Treat those documents as background",
+    "and set ended to false, however prominently the word Discharge appears in them.",
+    "An ending is the HOME HEALTH agency closing its own episode: its discharge summary, its discharge order, a",
+    "death or expiry notification, a transfer to hospice or to another home health agency, or a physician order",
+    "discontinuing skilled nursing at home.",
+    "",
+    "Do NOT count: a planned or anticipated discharge in the future, discharge planning or teaching, a goal about",
+    "discharge readiness, the word Discharge appearing only as a form heading or a cert-period label, or the",
+    "discharge of a DIFFERENT discipline (for example PT discharge while nursing continues).",
+    "If you are not certain the HOME HEALTH episode ended, set ended to false and explain in notes. Saying care",
+    "continued when it had not is corrected by a person reading the notes; saying care ended when it had not",
+    "stops a month of real visits being documented.",
+    "If nursing care ended, give the exact date it ended - the date of death, the discharge date, or the last",
+    "covered day as the document states it.",
+    'Return ONE JSON object only: {"ended":false,"date":"","reason":"","deceased":false,"disciplineOnly":"","whoDischarged":"","source":"","quote":"","notes":""}',
+    "whoDischarged: home health, hospital, SNF, ER, or empty. Only home health may set ended to true.",
+    "date: MM/DD/YYYY exactly as the document gives it, or an empty string if the documents say care ended but",
+    "never state a date - never guess one, and never use today's date.",
+    "reason: a few words, e.g. death, goals met, transferred to hospice, hospitalized.",
+    "deceased: true only if the documents say the patient died.",
+    "disciplineOnly: if the discharge is for one discipline only, name it (PT, OT, ST) and set ended to false.",
+    "quote: the sentence you based this on, copied verbatim.",
+    "source: the filename it came from.",
+    "No markdown, no commentary, no second object."
+  ].join(" ") });
+
+  const resp = await anthropic.messages.create({
+    model: MODEL,
+    max_tokens: 1500,
+    temperature: 0,
+    messages: [{ role: "user", content }]
+  });
+  const data = parseJSON((resp.content || []).map(b => b.text || "").join(""));
+  const str = v => String(v || "").trim();
+  const date = str(data.date);
+  // A hospital or facility discharge never ends home health care, whatever
+  // the model concluded: that document is the patient arriving, not leaving.
+  const by = str(data.whoDischarged).toLowerCase();
+  // Word-bounded on purpose: a bare "er" alternative also matches inside
+  // "another agency", which IS a home-health ending and must not be
+  // mistaken for an emergency room.
+  const byFacility = /\b(hospital|snf|skilled nursing facility|emergency|er|rehab|inpatient)\b/.test(by);
+  return {
+    ended: Boolean(data.ended) && !str(data.disciplineOnly) && !byFacility,
+    whoDischarged: str(data.whoDischarged),
+    date: /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(date) ? date : "",
+    reason: str(data.reason),
+    deceased: Boolean(data.deceased),
+    disciplineOnly: str(data.disciplineOnly),
+    source: str(data.source),
+    quote: str(data.quote),
+    notes: str(data.notes)
+  };
+}
