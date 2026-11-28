@@ -350,7 +350,7 @@ async function renderWordBodies(browser, notesHTML) {
           const trH = document.createElement("tr");
           const tdH = document.createElement("td");
           tdH.setAttribute("colspan", "2");
-          tdH.style.cssText = "text-align:center;padding-bottom:3pt";
+          tdH.style.cssText = "text-align:center;padding-bottom:1pt";
           // Word maps <h1>/<h2> to its built-in Heading styles, which add large
           // fonts and space-before/after and blow the header up. Emit plain divs
           // with the exact sizes instead.
@@ -359,7 +359,7 @@ async function renderWordBodies(browser, notesHTML) {
           const line = (txt, size, spacing) =>
             "<div style=" + String.fromCharCode(39) +
             "font-size:" + size + ";font-weight:bold;letter-spacing:" + spacing +
-            ";margin:0;padding:0;line-height:1.15" + String.fromCharCode(39) + ">" + txt + "</div>";
+            ";margin:0;padding:0;line-height:1.05" + String.fromCharCode(39) + ">" + txt + "</div>";
           tdH.innerHTML =
             (h1 ? line(h1.textContent, "14pt", "0.5pt") : "") +
             (h2 ? line(h2.textContent, "10pt", "2pt") : "");
@@ -434,7 +434,16 @@ async function renderWordBodies(browser, notesHTML) {
       // These would make Word shove whole blocks onto the next page.
       // Word-only: use the legacy break property Word understands, and stop
       // Word applying its own Heading styles to h1/h2.
-      css += " .sec,.intv,.sm,.bgrid,.left,.right,tr,td{page-break-inside:auto !important}";
+      // The site stylesheet pins these with "avoid !important" so the PDF
+      // engine never splits a section. Word needs the opposite: a row that
+      // cannot split is a row Word relocates whole. BOTH properties are
+      // reset - the site sets page-break-inside AND break-inside, and
+      // overriding only the first left the second standing.
+      css += " .sec,.intv,.sm,.bgrid,.cols,.left,.right,tr,td{page-break-inside:auto !important;break-inside:auto !important}";
+      // Give the page ~15mm more usable height so the header row and the
+      // body row fit together. Nothing here changes a font size: the note
+      // looks the same, it just sits a little closer to the paper edge.
+      css += " .sec,.intv,.sm{margin-bottom:2pt !important}";
       css += " .bgrid,.sigrow,.cols{display:table !important;width:100% !important}";
       css += " h1,h2,h3{margin:0 !important;padding:0 !important;line-height:1.15 !important;font-family:inherit !important}";
       return { body: document.body.innerHTML, style: css };
@@ -455,7 +464,10 @@ async function renderWordBodies(browser, notesHTML) {
 function wrapWordDoc(bodies, styleBlock, filename) {
   const NS = '<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">';
   const MSO = '<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View><w:Zoom>100</w:Zoom></w:WordDocument></xml><![endif]-->';
-  const PAGE = '@page WordSection1 {size:210mm 297mm; margin:10mm 8mm 10mm 8mm;} div.WordSection1 {page:WordSection1;} table{border-collapse:collapse}';
+  // 5mm top and bottom rather than 10mm: 10mm of the ~11mm the header
+  // needs, recovered from white space nobody reads. The side margins are
+  // untouched, so line lengths and the two-column split are unchanged.
+  const PAGE = '@page WordSection1 {size:210mm 297mm; margin:5mm 8mm 5mm 8mm;} div.WordSection1 {page:WordSection1;} table{border-collapse:collapse}';
   const BRK = '<br clear="all" style="page-break-before:always">';
   const head = NS + '<head><meta charset="utf-8">' + MSO + '<style>' + PAGE + styleBlock + '</style></head><body><div class="WordSection1">';
   const body = bodies.map((b, i) => (i ? BRK + b : b)).join("");
